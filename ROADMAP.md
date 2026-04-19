@@ -3,7 +3,7 @@
 Planned and possible improvements for `session_audit`.
 Not a commitment — just a parking lot so nothing gets forgotten.
 
-Last edited: 2026-04-19.
+Last edited: 2026-04-19 (added Token & result analysis section).
 
 ---
 
@@ -43,6 +43,73 @@ parser = "rtk"                   # built-in parser name
 
 Fallback: keep a built-in RTK impl, but let users declare additional
 tools without recompiling.
+
+---
+
+## Token & result analysis
+
+Claude Code transcripts already carry both per-turn token counts (`usage`
+field on every assistant message: `input_tokens`, `output_tokens`,
+`cache_creation_input_tokens`, `cache_read_input_tokens`) and the full
+text of every tool result (`tool_result` blocks on user-role messages,
+correlated to tool_use blocks via `tool_use_id`). We currently ignore
+both. Exposing them unlocks real optimisation feedback: which calls cost
+the most context, where the cache is or isn't helping, which Reads
+became dead weight.
+
+### Phase 1 — surface what's free
+
+- Parse `message.usage` from assistant turns → aggregate into
+  `Session { total_input, total_output, total_cache_read,
+  total_cache_created }`.
+- Summary line: "Total context: X in / Y out · cache hit Z%".
+- Parse `tool_result` blocks, correlate by `tool_use_id`, attach to
+  each `ToolCall` as `result_chars: usize` + `result_preview: String`
+  (first 500 chars, stored only).
+- Flow sequence row gains a column: `│ out: 2.3KB (~600 tok)` using
+  the `chars/4` heuristic for approximate tokens.
+
+### Phase 2 — per-call attribution
+
+- For each tool call in assistant-turn N, compute the input-token
+  delta between turn N and turn N+1. That delta is the "ingress cost"
+  of whatever tool results were returned during turn N. If N had
+  multiple tool_use blocks, split the delta in proportion to each
+  result's `result_chars`.
+- Summary section **"Heavy results"** — top-10 tool calls by
+  attributed cost (sorted by delta or by raw result size).
+- Flow tab: bind `r` to expand the selected call's full result
+  preview in the detail pane (currently the detail pane only shows
+  the input).
+
+### Phase 3 — visual signals & accuracy
+
+- New Timeline overlay — context size over time. Shows where the
+  session "inhaled" a big file and how input_tokens evolved.
+- Cache-hit-rate section: `cache_read / (input_tokens + cache_read)`
+  with colour bands (green >70%, yellow 40-70%, red <40%).
+- **Wasted read** heuristic: flag Read calls whose file path never
+  appears in subsequent Edits, Greps, or other Reads in the same
+  session. False positives possible — present as hint, not verdict.
+- Optional `tiktoken-rs` integration for accurate token counts;
+  gated behind a `--accurate-tokens` flag (adds ~5 MB to the binary).
+
+### Constraints & risks
+
+- `usage` schema is not a public contract. Parse defensively with
+  `#[serde(default)]` on every field.
+- Full tool results can contain secrets (read of `.env`, cat of
+  credentials file). Adding a warning to the README — *"don't share
+  session_audit output verbatim from sessions with sensitive data"*
+  — is mandatory before Phase 1 ships.
+- Memory budget: in a pathological session (100× `cat` on megabyte
+  files) storing full results could exceed 500 MB. Phase 1 stores
+  only previews plus size; raw results are read on-demand in Phase 2
+  when the user hits `r`.
+- Token heuristic (`chars/4`) is ±15% for English code and prose but
+  diverges on CJK and very dense binaries. Worst case users see
+  "600 tok" when it's really 900 — acceptable for a relative
+  comparison, not for exact billing. Phase 3 makes this accurate.
 
 ---
 
